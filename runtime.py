@@ -302,7 +302,12 @@ class StereoGraftRuntime:
 
         resolved_profile = int(memory_profile)
         if resolved_profile < 0:
-            resolved_profile = int(wgp.server_config.get("profile", 4))
+            if hasattr(wgp, "get_default_profile"):
+                resolved_profile = int(wgp.get_default_profile("video"))
+            else:
+                resolved_profile = int(
+                    wgp.server_config.get("video_profile", wgp.server_config.get("profile", 4))
+                )
         if self.model is not None and self.variant == variant and self.loaded_profile == resolved_profile:
             return
         if variant not in MODEL_TYPES:
@@ -313,14 +318,18 @@ class StereoGraftRuntime:
             raise RuntimeError("StereoGraft LTX-2 requires CUDA")
         self.variant = variant
         self.loaded_profile = resolved_profile
+        print(f"[StereoGraft] Loading {variant} with MMGP Memory Profile {resolved_profile}...")
         try:
+            # NOTE: extension=None is intentional — wgp.load_models() and init_pipe() hardcode
+            # Profile 0 whenever extension is not None (via postprocessing.memory.configure).
+            # Keeping track_as_main=False ensures we never overwrite Wan2GP's main model slot.
             self.model, self.offloadobj = wgp.load_models(
                 MODEL_TYPES[variant],
                 override_profile=resolved_profile,
                 output_type="video",
                 runtime_model_type=FAKE_MODEL_TYPES[variant],
                 track_as_main=False,
-                extension=True,
+                extension=None,
             )
             offload_registry.register_offloadobj(RUNTIME_NAME, self.offloadobj, self.release)
         except Exception:
