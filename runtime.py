@@ -549,6 +549,7 @@ class StereoGraftRuntime:
                     mask_1fhw = holes_fhw.unsqueeze(0).to(torch.uint8).mul(255).cpu().contiguous()
                     gen_res = self.model.generate(
                         input_prompt=clean_prompt,
+                        n_prompt="",
                         sampling_steps=inpaint_steps,
                         guide_scale=1.0,
                         guide_phases=1,
@@ -557,6 +558,9 @@ class StereoGraftRuntime:
                         video_prompt_type="VGMA",
                         denoising_strength=1.0,
                         masking_strength=0.0,
+                        input_video_strength=1.0,
+                        audio_cfg_scale=1.0,
+                        audio_scale=1.0,
                         loras_selected=[inpaint_lora_path],
                         sample_solver="distilled_8_steps_ancestral" if self.variant == "stereograft_ltx25" else "",
                         frame_num=work_frames,
