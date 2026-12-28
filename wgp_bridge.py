@@ -114,6 +114,16 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
     MIN_WINDOW_FRAMES = TEMPORAL_STRIDE + 1
     WINDOW_SIZE_VALUES = tuple(range(MIN_WINDOW_FRAMES, MAX_WINDOW_FRAMES + 1, TEMPORAL_STRIDE))
     WINDOW_OVERLAP_VALUES = tuple(range(1, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE))
+    MEMORY_PROFILE_CHOICES = (
+        ("Use WanGP Default Video Profile (Recommended)", -1),
+        ("Profile 0 - AutoRAM_AutoVRAM", 0),
+        ("Profile 1 - HighRAM_HighVRAM", 1),
+        ("Profile 2 - HighRAM_LowVRAM", 2),
+        ("Profile 3 - LowRAM_HighVRAM", 3),
+        ("Profile 4 - LowRAM_LowVRAM (Pinned RAM)", 4),
+        ("Profile 5 - VerylowRAM_LowVRAM", 5),
+    )
+    MEMORY_PROFILE_VALUES = {-1, 0, 1, 2, 3, 4, 5}
 
     def __init__(self, server_config: dict[str, Any], files_locator):
         self.server_config = server_config
@@ -124,6 +134,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return {
             "window_size": DEFAULT_WINDOW_FRAMES,
             "window_overlap": WINDOW_OVERLAP_FRAMES,
+            "memory_profile": -1,
             "depth_mode": "auto",
             "use_inpaint_lora": True,
             "save_depth_video": False,
@@ -143,11 +154,16 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             ov = int(normalized["window_overlap"])
         except (TypeError, ValueError):
             ov = WINDOW_OVERLAP_FRAMES
+        try:
+            mp = int(normalized.get("memory_profile", -1))
+        except (TypeError, ValueError):
+            mp = -1
         dm = str(normalized.get("depth_mode", "auto") or "auto").strip().lower()
         normalized["window_size"] = ws if ws in cls.WINDOW_SIZE_VALUES else DEFAULT_WINDOW_FRAMES
         normalized["window_overlap"] = ov if ov in cls.WINDOW_OVERLAP_VALUES else WINDOW_OVERLAP_FRAMES
         if normalized["window_overlap"] >= normalized["window_size"]:
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
+        normalized["memory_profile"] = mp if mp in cls.MEMORY_PROFILE_VALUES else -1
         normalized["depth_mode"] = dm if dm in DEPTH_MODE_VALUES else "auto"
         normalized["use_inpaint_lora"] = bool(normalized.get("use_inpaint_lora", True))
         normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
@@ -183,6 +199,13 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     interactive=not lock_config,
                 )
             with gr.Row():
+                memory_profile = gr.Dropdown(
+                    choices=list(self.MEMORY_PROFILE_CHOICES),
+                    value=int(config.get("memory_profile", -1)),
+                    label="StereoGraft MMGP Memory Profile",
+                    info="Use WanGP Default Video Profile (e.g. Profile 4 with pinned RAM, avoids SSD streaming) or override with a specific profile 0..5.",
+                    interactive=not lock_config,
+                )
                 depth_mode = gr.Dropdown(
                     choices=list(DEPTH_MODES),
                     value=str(config.get("depth_mode", "auto") or "auto"),
@@ -190,6 +213,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     info="Auto uses Depth Anything V3 Large if downloaded, otherwise built-in Depth Anything V2 ViT-L.",
                     interactive=not lock_config,
                 )
+            with gr.Row():
                 use_inpaint_lora = gr.Checkbox(
                     value=bool(config.get("use_inpaint_lora", True)),
                     label="Context-Aware In-Outpainting IC-LoRA (Recommended)",
@@ -218,6 +242,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return [
             ("window_size", window_size),
             ("window_overlap", window_overlap),
+            ("memory_profile", memory_profile),
             ("depth_mode", depth_mode),
             ("use_inpaint_lora", use_inpaint_lora),
             ("save_depth_video", save_depth_video),
@@ -312,7 +337,8 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         self.download(process_files, spatial_upsampling=spatial_upsampling)
         from .runtime import load_model
 
-        load_model(self.split_value(spatial_upsampling)[0])
+        cfg = self.config()
+        load_model(self.split_value(spatial_upsampling)[0], memory_profile=int(cfg.get("memory_profile", -1)))
 
     def upscale(
         self,
@@ -342,9 +368,10 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         if split is None or split[0] not in MODEL_TYPES:
             raise ValueError(f"Unknown StereoGraft method: {spatial_upsampling}")
 
-        from .runtime import RUNTIME
+        from .runtime import RUNTIME, load_model
 
         cfg = self.config()
+        load_model(split[0], memory_profile=int(cfg.get("memory_profile", -1)))
         steps_int = int(stereo_steps or 16)
         inv_iters = int(invert_iters) if invert_iters else (3 if steps_int >= 50 else 2)
         try:

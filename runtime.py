@@ -294,23 +294,29 @@ class StereoGraftRuntime:
         self.variant: str | None = None
         self.model: Any = None
         self.offloadobj: Any = None
+        self.loaded_profile: int | None = None
         self._loaded_loras_sig: tuple[tuple[str, ...], tuple[float, ...]] | None = None
 
-    def load(self, variant: str) -> None:
-        if self.model is not None and self.variant == variant:
+    def load(self, variant: str, memory_profile: int = -1) -> None:
+        import wgp
+
+        resolved_profile = int(memory_profile)
+        if resolved_profile < 0:
+            resolved_profile = int(wgp.server_config.get("profile", 4))
+        if self.model is not None and self.variant == variant and self.loaded_profile == resolved_profile:
             return
         if variant not in MODEL_TYPES:
             raise ValueError(f"Unknown StereoGraft variant: {variant}")
-        import wgp
 
         self.release()
         if not torch.cuda.is_available():
             raise RuntimeError("StereoGraft LTX-2 requires CUDA")
         self.variant = variant
+        self.loaded_profile = resolved_profile
         try:
             self.model, self.offloadobj = wgp.load_models(
                 MODEL_TYPES[variant],
-                override_profile=0,
+                override_profile=resolved_profile,
                 output_type="video",
                 runtime_model_type=FAKE_MODEL_TYPES[variant],
                 track_as_main=False,
@@ -491,7 +497,7 @@ class StereoGraftRuntime:
         if self.offloadobj is not None:
             offload_registry.unregister_offloadobj(RUNTIME_NAME, self.offloadobj)
             self.offloadobj.release()
-        self.variant = self.model = self.offloadobj = self._loaded_loras_sig = None
+        self.variant = self.model = self.offloadobj = self.loaded_profile = self._loaded_loras_sig = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1105,8 +1111,8 @@ class StereoGraftRuntime:
 RUNTIME = StereoGraftRuntime()
 
 
-def load_model(variant: str) -> None:
-    RUNTIME.load(variant)
+def load_model(variant: str, memory_profile: int = -1) -> None:
+    RUNTIME.load(variant, memory_profile=memory_profile)
 
 
 def release_model() -> None:
