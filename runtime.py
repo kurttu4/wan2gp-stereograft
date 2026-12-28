@@ -294,7 +294,7 @@ class StereoGraftRuntime:
         self.variant: str | None = None
         self.model: Any = None
         self.offloadobj: Any = None
-        self._loaded_inpaint_lora: str | None = None
+        self._loaded_loras_sig: tuple[tuple[str, ...], tuple[float, ...]] | None = None
 
     def load(self, variant: str) -> None:
         if self.model is not None and self.variant == variant:
@@ -331,7 +331,11 @@ class StereoGraftRuntime:
                 return found
         except Exception:
             pass
-        # 2. Check Wan2GP loras/ltx2 folder
+        # 2. Check Wan2GP loras/ltx2 folder (even before wgp lookup)
+        default_lora_dir = os.path.join(os.getcwd(), "loras", "ltx2")
+        local_default = os.path.join(default_lora_dir, INPAINT_LORA_FILENAME)
+        if os.path.isfile(local_default):
+            return local_default
         wgp = sys.modules.get("wgp")
         if wgp is not None and self.variant in MODEL_TYPES:
             try:
@@ -349,33 +353,124 @@ class StereoGraftRuntime:
                 print(f"[StereoGraft] Could not download/locate in-outpainting LoRA: {exc}")
         return None
 
-    def _ensure_inpaint_lora(self, enable: bool, progress_callback=None) -> str | None:
-        if not enable:
-            if self._loaded_inpaint_lora is not None:
-                try:
-                    from mmgp import offload
+    def _resolve_extra_loras(self, extra_loras_str: str) -> list[tuple[str, float]]:
+        """Parse comma/newline-separated 'filename.safetensors:0.8, other.safetensors' entries."""
+        raw = str(extra_loras_str or "").strip()
+        if not raw:
+            return []
+        entries = [part.strip() for chunk in raw.replace("\n", ",").split(",") for part in [chunk.strip()] if part]
+        if not entries:
+            return []
 
-                    transformer, _ = self.model.get_trans_lora()
-                    offload.load_loras_into_model(transformer, [], [], activate_all_loras=False)
+        wgp = sys.modules.get("wgp")
+        lora_dir = None
+        if wgp is not None and self.variant in MODEL_TYPES:
+            try:
+                lora_dir = wgp.get_lora_dir(MODEL_TYPES[self.variant])
+            except Exception:
+                lora_dir = None
+        if not lora_dir:
+            cand_dir = os.path.join(os.getcwd(), "loras", "ltx2")
+            if os.path.isdir(cand_dir):
+                lora_dir = cand_dir
+
+        resolved: list[tuple[str, float]] = []
+        for entry in entries:
+            name = entry.strip().strip('"').strip("'")
+            mult = 1.0
+            if ":" in name:
+                head, tail = name.rsplit(":", 1)
+                try:
+                    mult = float(tail.strip())
+                    name = head.strip().strip('"').strip("'")
+                except ValueError:
+                    pass
+            if not name:
+                continue
+
+            found_path = None
+            # 1. Exact path
+            if os.path.isfile(name):
+                found_path = name
+            # 2. Inside Wan2GP loras/<model> folder (direct or subfolder)
+            if not found_path and lora_dir and os.path.isdir(lora_dir):
+                direct = os.path.join(lora_dir, name)
+                if os.path.isfile(direct):
+                    found_path = direct
+                else:
+                    target_lower = os.path.basename(name).lower()
+                    for root, _, files in os.walk(lora_dir):
+                        for fn in files:
+                            if fn.lower() == target_lower or (not target_lower.endswith(".safetensors") and fn.lower() == f"{target_lower}.safetensors"):
+                                found_path = os.path.join(root, fn)
+                                break
+                        if found_path:
+                            break
+            # 3. Inside Wan2GP ckpts via files_locator
+            if not found_path:
+                try:
+                    from shared.utils import files_locator as fl
+
+                    cand = fl.locate_file(name, error_if_none=False)
+                    if not cand and not name.lower().endswith(".safetensors"):
+                        cand = fl.locate_file(f"{name}.safetensors", error_if_none=False)
+                    if cand and os.path.isfile(cand):
+                        found_path = cand
                 except Exception:
                     pass
-                self._loaded_inpaint_lora = None
-            return None
 
-        lora_path = self._resolve_inpaint_lora_path(progress_callback=progress_callback)
-        if not lora_path:
-            return None
-        if self._loaded_inpaint_lora == lora_path:
-            return lora_path
+            if found_path:
+                resolved.append((found_path, mult))
+            else:
+                print(f"[StereoGraft] Warning: Extra LoRA not found (skipped): {name}")
+        return resolved
 
-        import wgp
+    def _ensure_loras(
+        self,
+        *,
+        enable_inpaint: bool,
+        extra_loras_str: str = "",
+        progress_callback=None,
+    ) -> tuple[str | None, list[str]]:
+        inpaint_path = self._resolve_inpaint_lora_path(progress_callback=progress_callback) if enable_inpaint else None
+        extra_list = self._resolve_extra_loras(extra_loras_str)
+
+        paths: list[str] = []
+        mults: list[float] = []
+        seen: set[str] = set()
+        if inpaint_path:
+            norm = os.path.normcase(os.path.abspath(inpaint_path))
+            seen.add(norm)
+            paths.append(inpaint_path)
+            mults.append(1.0)
+        for p, m in extra_list:
+            norm = os.path.normcase(os.path.abspath(p))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            paths.append(p)
+            mults.append(float(m))
+
+        sig = (tuple(paths), tuple(mults))
+        if self._loaded_loras_sig == sig:
+            return inpaint_path, paths
+
         from mmgp import offload
+        import wgp
 
         transformer, _ = self.model.get_trans_lora()
+        if not paths:
+            try:
+                offload.load_loras_into_model(transformer, [], [], activate_all_loras=False)
+            except Exception:
+                pass
+            self._loaded_loras_sig = sig
+            return None, []
+
         offload.load_loras_into_model(
             transformer,
-            [lora_path],
-            [1.0],
+            paths,
+            mults,
             activate_all_loras=True,
             preprocess_sd=wgp.get_loras_preprocessor(transformer, FAKE_MODEL_TYPES[self.variant]),
             pinnedLora=False,
@@ -384,17 +479,19 @@ class StereoGraftRuntime:
         )
         if getattr(transformer, "_loras_errors", None):
             errs = ", ".join(msg for _, msg in transformer._loras_errors)
-            print(f"[StereoGraft] Warning loading in-outpainting LoRA: {errs}")
-            return None
-        self._loaded_inpaint_lora = lora_path
-        print(f"[StereoGraft] Loaded context-aware In-Outpainting IC-LoRA: {os.path.basename(lora_path)}")
-        return lora_path
+            print(f"[StereoGraft] Warning loading LoRAs: {errs}")
+            if inpaint_path and not extra_list:
+                return None, []
+        self._loaded_loras_sig = sig
+        summary = ", ".join(f"{os.path.basename(p)}:{m:g}" for p, m in zip(paths, mults))
+        print(f"[StereoGraft] Active LoRAs: {summary}")
+        return inpaint_path, paths
 
     def release(self) -> None:
         if self.offloadobj is not None:
             offload_registry.unregister_offloadobj(RUNTIME_NAME, self.offloadobj)
             self.offloadobj.release()
-        self.variant = self.model = self.offloadobj = self._loaded_inpaint_lora = None
+        self.variant = self.model = self.offloadobj = self._loaded_loras_sig = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -423,6 +520,7 @@ class StereoGraftRuntime:
         soft_seam_blend: bool,
         warp_grid_size: int,
         use_inpaint_lora: bool,
+        extra_loras: str,
         vae_tile_size,
         window_label: str,
         abort_callback=None,
@@ -499,7 +597,11 @@ class StereoGraftRuntime:
 
         # 2b. Native Context-Aware LTX In-Outpainting IC-LoRA path (8 distilled steps + 7-level Laplacian Blend!)
         if pixel_accurate_warp and use_inpaint_lora:
-            inpaint_lora_path = self._ensure_inpaint_lora(True, progress_callback=progress_callback)
+            inpaint_lora_path, active_loras = self._ensure_loras(
+                enable_inpaint=True,
+                extra_loras_str=extra_loras,
+                progress_callback=progress_callback,
+            )
             if inpaint_lora_path:
                 depth_cfhw = (
                     _build_debug_pixel_warp_cfhw(warped_work_cfhw, depths, holes_fhw, orig_frames, orig_h, orig_w)
@@ -561,7 +663,7 @@ class StereoGraftRuntime:
                         input_video_strength=1.0,
                         audio_cfg_scale=1.0,
                         audio_scale=1.0,
-                        loras_selected=[inpaint_lora_path],
+                        loras_selected=active_loras,
                         sample_solver="distilled_8_steps_ancestral" if self.variant == "stereograft_ltx25" else "",
                         frame_num=work_frames,
                         height=work_h,
@@ -604,8 +706,8 @@ class StereoGraftRuntime:
                     )
                 return right_cfhw.contiguous(), depth_cfhw
         else:
-            # Ensure in-outpainting LoRA is deactivated if running classic 32x32 latent StereoGraft
-            self._ensure_inpaint_lora(False)
+            # Deactivate in-outpainting LoRA (keep any user-specified Extra LoRAs active if provided)
+            self._ensure_loras(enable_inpaint=False, extra_loras_str=extra_loras)
 
         # 3. Encode prompt via Wan2GP's cached Gemma text encoder
         _report(progress_callback, f"{prefix}Encoding prompt")
@@ -905,6 +1007,7 @@ class StereoGraftRuntime:
         soft_seam_blend: bool = False,
         warp_grid_size: int = 1,
         use_inpaint_lora: bool = True,
+        extra_loras: str = "",
         frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
@@ -952,6 +1055,7 @@ class StereoGraftRuntime:
                 soft_seam_blend=soft_seam_blend,
                 warp_grid_size=warp_grid_size,
                 use_inpaint_lora=use_inpaint_lora,
+                extra_loras=extra_loras,
                 vae_tile_size=vae_tile_size,
                 window_label=win_label,
                 abort_callback=abort_callback,
