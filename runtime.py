@@ -240,18 +240,53 @@ def _build_debug_depth_and_warp_cfhw(
         return torch.cat((depth_cfhw, warped_cfhw), dim=3).contiguous()
 
 
-def _save_depth_video_mp4(depth_cfhw: torch.Tensor, fps: float, frame_offset: int = 0) -> str | None:
+def _resolve_real_source_path(source_path: str | None) -> str | None:
+    raw = str(source_path or "").strip()
+    if not raw:
+        return None
     try:
-        wgp = sys.modules.get("wgp")
-        save_dir = None
-        if wgp is not None and hasattr(wgp, "server_config"):
-            save_dir = wgp.server_config.get("save_path") or wgp.server_config.get("output_dir")
-        if not save_dir:
-            save_dir = os.path.join(os.getcwd(), "outputs")
-        os.makedirs(save_dir, exist_ok=True)
+        from shared.utils.virtual_media import parse_virtual_media_path
+
+        parsed = parse_virtual_media_path(raw)
+        if isinstance(parsed, dict) and parsed.get("path"):
+            raw = str(parsed["path"])
+        elif isinstance(parsed, tuple) and parsed and parsed[0]:
+            raw = str(parsed[0])
+    except Exception:
+        pass
+    # Strip any trailing virtual query/fragment markers if parser signature differed
+    if not os.path.exists(raw) and "::" in raw:
+        cand = raw.split("::", 1)[0]
+        if os.path.exists(cand) or os.path.isdir(os.path.dirname(cand)):
+            raw = cand
+    if os.path.isfile(raw) or (os.path.dirname(raw) and os.path.isdir(os.path.dirname(raw))):
+        return os.path.abspath(raw)
+    return None
+
+
+def _save_depth_video_mp4(
+    depth_cfhw: torch.Tensor,
+    fps: float,
+    frame_offset: int = 0,
+    source_path: str | None = None,
+) -> str | None:
+    try:
+        real_src = _resolve_real_source_path(source_path)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         suffix = f"_f{int(frame_offset)}" if frame_offset else ""
-        out_path = os.path.join(save_dir, f"stereograft_depth_{stamp}{suffix}.mp4")
+        if real_src:
+            save_dir = os.path.dirname(real_src)
+            stem = os.path.splitext(os.path.basename(real_src))[0][:110]
+            out_path = os.path.join(save_dir, f"{stem}_stereograft_mask_{stamp}{suffix}.mp4")
+        else:
+            wgp = sys.modules.get("wgp")
+            save_dir = None
+            if wgp is not None and hasattr(wgp, "server_config"):
+                save_dir = wgp.server_config.get("save_path") or wgp.server_config.get("output_dir")
+            if not save_dir:
+                save_dir = os.path.join(os.getcwd(), "outputs")
+            os.makedirs(save_dir, exist_ok=True)
+            out_path = os.path.join(save_dir, f"stereograft_depth_{stamp}{suffix}.mp4")
         frames_fhwc = depth_cfhw.permute(1, 2, 3, 0).detach().cpu().numpy()
         try:
             import imageio
@@ -1096,6 +1131,7 @@ class StereoGraftRuntime:
         warp_grid_size: int = 1,
         use_inpaint_lora: bool = True,
         extra_loras: str = "",
+        source_path: str = "",
         frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
@@ -1181,7 +1217,7 @@ class StereoGraftRuntime:
 
         if save_depth_video and depth_full is not None:
             _report(progress_callback, "Saving processed depth video")
-            _save_depth_video_mp4(depth_full, fps=fps, frame_offset=frame_offset)
+            _save_depth_video_mp4(depth_full, fps=fps, frame_offset=frame_offset, source_path=source_path)
             del depth_full
 
         _report(progress_callback, "Composing stereo output")

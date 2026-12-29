@@ -385,6 +385,50 @@ def _pixel_warp_video_on_device(
             if n_t.shape != (H, W):
                 n_t = F.interpolate(n_t[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
 
+            frame_chw = video_cfhw[:, f].to(device=dev)
+
+            # RGB-Guided Depth Edge Snap along steep cliffs (horizontal & vertical):
+            # Depth Anything ViT patches often blur or erode silhouette boundaries by 1-3px.
+            # On the LEFT edge of a person, eroded/soft depth causes inner foreground pixels
+            # (higher disparity) to overtake the leftmost 1-3px of the arm/leg/head and slice
+            # them off! Snapping cliff-adjacent depth pixels to the color-matching side aligns
+            # depth precisely to the true RGB silhouette on BOTH left and right edges.
+            if H >= 8 and W >= 8:
+                rgb_f = frame_chw.float()  # (3, H, W)
+                cliff_n = max(4.0, float(max_disparity_px) * 0.20) / max(float(max_disparity_px), 1.0)
+                for rad in (2, 1):
+                    # Horizontal snap (fixes left-edge slicing and right-edge halo/bites)
+                    n_pad = F.pad(n_t[None, None], (rad, rad, 0, 0), mode="replicate")[0, 0]
+                    r_pad = F.pad(rgb_f[None], (rad, rad, 0, 0), mode="replicate")[0]
+                    d_l = n_pad[:, :-2 * rad]
+                    d_r = n_pad[:, 2 * rad:]
+                    rgb_l = r_pad[:, :, :-2 * rad]
+                    rgb_r = r_pad[:, :, 2 * rad:]
+                    is_cliff = (d_r - d_l).abs() >= cliff_n
+                    contrast = (rgb_r - rgb_l).abs().mean(dim=0) >= 16.0
+                    dist_l = (rgb_f - rgb_l).abs().mean(dim=0)
+                    dist_r = (rgb_f - rgb_r).abs().mean(dim=0)
+                    active = is_cliff & contrast
+                    snap_r = active & (dist_r * 1.25 < dist_l)
+                    snap_l = active & (dist_l * 1.25 < dist_r)
+                    n_t = torch.where(snap_r, d_r, torch.where(snap_l, d_l, n_t))
+
+                    # Vertical snap (aligns top of hair & shoulders to true RGB silhouette)
+                    n_pad_v = F.pad(n_t[None, None], (0, 0, rad, rad), mode="replicate")[0, 0]
+                    r_pad_v = F.pad(rgb_f[None], (0, 0, rad, rad), mode="replicate")[0]
+                    d_u = n_pad_v[:-2 * rad, :]
+                    d_d = n_pad_v[2 * rad:, :]
+                    rgb_u = r_pad_v[:, :-2 * rad, :]
+                    rgb_d = r_pad_v[:, 2 * rad:, :]
+                    is_cliff_v = (d_d - d_u).abs() >= cliff_n
+                    contrast_v = (rgb_d - rgb_u).abs().mean(dim=0) >= 16.0
+                    dist_u = (rgb_f - rgb_u).abs().mean(dim=0)
+                    dist_d = (rgb_f - rgb_d).abs().mean(dim=0)
+                    active_v = is_cliff_v & contrast_v
+                    snap_d = active_v & (dist_d * 1.25 < dist_u)
+                    snap_u = active_v & (dist_u * 1.25 < dist_d)
+                    n_t = torch.where(snap_d, d_d, torch.where(snap_u, d_u, n_t))
+
             # Keep 1px-accurate smooth depth for foreground warping so block_size > 1 NEVER
             # creates jagged square staircases or bites pixels out of the person's body!
             # (block_size 4/8/16 quantizes the background disocclusion mask onto a real B×B grid
@@ -425,7 +469,7 @@ def _pixel_warp_video_on_device(
             disp_dest = torch.zeros(n_pix, dtype=torch.long, device=dev)
             disp_dest[e_dst[win]] = dx[valid][win].abs()
 
-            frame_flat = video_cfhw[:, f].to(device=dev).reshape(3, n_pix)
+            frame_flat = frame_chw.reshape(3, n_pix)
             shifted_flat = frame_flat[:, src_of_dest].clone()
 
             # 1D Continuous Surface Span Splatting (strictly on smooth non-cliff surfaces):
