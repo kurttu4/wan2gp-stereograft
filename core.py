@@ -431,6 +431,60 @@ def _pixel_warp_video_on_device(
 
             frame_flat = video_cfhw[:, f].to(device=dev).reshape(3, n_pix)
             shifted_flat = frame_flat[:, src_of_dest].clone()
+
+            # 1D Continuous Surface Span Splatting:
+            # When a curved foreground surface (pants, arm, face, angled wall) steps down smoothly
+            # in disparity (1 <= w[x] - w[x+1] < min_gap), point splatting leaves 1..(min_gap-1)px
+            # gaps where the distant background wall (w~0) pokes straight through the person as
+            # bright diagonal streaks! Bridging adjacent pixels on the SAME continuous surface
+            # fills those sub-cliff gaps with interpolated foreground RGB & high foreground disparity
+            # so they properly occlude the background wall in the Z-buffer, while never bridging
+            # real disocclusion cliffs (dw >= min_gap).
+            if W >= 2 and min_gap >= 2:
+                w0_hw = w_hw[:, :-1]
+                w1_hw = w_hw[:, 1:]
+                dw_hw = w0_hw - w1_hw
+                fly_pair = flying_hw[:, :-1] | flying_hw[:, 1:]
+                cont_hw = (dw_hw >= 1) & (dw_hw < min_gap) & (~fly_pair)
+                if bool(cont_hw.any()):
+                    col0 = col_grid[:, :-1]
+                    row0 = torch.arange(H, dtype=torch.long, device=dev).unsqueeze(1).expand(H, W - 1)
+                    x0_hw = col0 - w0_hw
+                    src0_hw = row0 * W + col0
+                    src1_hw = src0_hw + 1
+                    for s in range(1, min_gap):
+                        sel = cont_hw & (dw_hw >= s)
+                        if not bool(sel.any()):
+                            break
+                        dx_s = x0_hw[sel] + s
+                        in_b = (dx_s >= 0) & (dx_s < W)
+                        if not bool(in_b.any()):
+                            continue
+                        r_s = row0[sel][in_b]
+                        dst_s = r_s * W + dx_s[in_b]
+                        w0_s = w0_hw[sel][in_b].float()
+                        w1_s = w1_hw[sel][in_b].float()
+                        dw_s = dw_hw[sel][in_b].float()
+                        t_s = float(s) / (dw_s + 1.0)
+                        w_mid = torch.round(w0_s * (1.0 - t_s) + w1_s * t_s).to(torch.long)
+                        s0_idx = src0_hw[sel][in_b]
+                        s1_idx = src1_hw[sel][in_b]
+
+                        # Z-buffer: bridged foreground span wins if destination is uncovered OR has smaller disparity
+                        span_key = w_mid * n_pix + s0_idx
+                        span_best = torch.full((n_pix,), -1, dtype=span_key.dtype, device=dev)
+                        span_best.scatter_reduce_(0, dst_s, span_key, reduce="amax", include_self=True)
+                        s_win = (span_key == span_best[dst_s]) & ((~covered[dst_s]) | (w_mid > disp_dest[dst_s]))
+                        if bool(s_win.any()):
+                            win_dst = dst_s[s_win]
+                            win_t = t_s[s_win][None, :]
+                            rgb0 = frame_flat[:, s0_idx[s_win]].float()
+                            rgb1 = frame_flat[:, s1_idx[s_win]].float()
+                            rgb_mid = (rgb0 * (1.0 - win_t) + rgb1 * win_t).round().clamp(0.0, 255.0).to(torch.uint8)
+                            shifted_flat[:, win_dst] = rgb_mid
+                            disp_dest[win_dst] = w_mid[s_win]
+                            covered[win_dst] = True
+
             hole_hw = (~covered).reshape(H, W)
 
             # Separate real disocclusion holes (depth jumps >= 25% of max_disparity, min 6px)
