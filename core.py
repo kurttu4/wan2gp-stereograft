@@ -399,16 +399,20 @@ def _pixel_warp_video_on_device(
 
             w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
 
-            # Drop "flying" anti-aliased depth-cliff pixels (mixed half-skin / half-wall ramp pixels)
-            # so they don't leave a dark/fuzzy fringe hanging off the right edge of arms/elbows.
+            # Drop ONLY true 2D "flying" mid-cliff pixels floating in mid-air between foreground and
+            # background (both horizontal cliffs like ear/arm AND vertical cliffs like top of hair/shoulders),
+            # while NEVER chewing into solid foreground rim pixels (ear, jaw, cheek, hair body).
             w_f = w_hw.float()
-            diff_l = torch.zeros_like(w_f)
-            diff_r = torch.zeros_like(w_f)
-            diff_l[:, 1:] = (w_f[:, 1:] - w_f[:, :-1]).abs()
-            diff_r[:, :-1] = (w_f[:, :-1] - w_f[:, 1:]).abs()
-            max_diff = torch.maximum(diff_l, diff_r)
-            local_max_w = F.max_pool2d(w_f[None, None], kernel_size=(1, 5), stride=1, padding=(0, 2))[0, 0]
-            flying_hw = (max_diff >= cliff_thresh) & (w_f < local_max_w - 2.0)
+            local_max_w = F.max_pool2d(w_f[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
+            local_min_w = -F.max_pool2d(-w_f[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
+            local_span = local_max_w - local_min_w
+            cliff_span_thresh = max(6.0, float(max_disparity_px) * 0.25)
+            fg_keep_margin = max(3.0, float(max_disparity_px) * 0.15)
+            flying_hw = (
+                (local_span >= cliff_span_thresh)
+                & (w_f < local_max_w - fg_keep_margin)
+                & (w_f > local_min_w + 1.5)
+            )
 
             dx = -w_hw.reshape(n_pix)
             fdx = px + dx
@@ -432,27 +436,26 @@ def _pixel_warp_video_on_device(
             frame_flat = video_cfhw[:, f].to(device=dev).reshape(3, n_pix)
             shifted_flat = frame_flat[:, src_of_dest].clone()
 
-            # 1D Continuous Surface Span Splatting:
-            # When a curved foreground surface (pants, arm, face, angled wall) steps down smoothly
-            # in disparity (1 <= w[x] - w[x+1] < min_gap), point splatting leaves 1..(min_gap-1)px
-            # gaps where the distant background wall (w~0) pokes straight through the person as
-            # bright diagonal streaks! Bridging adjacent pixels on the SAME continuous surface
-            # fills those sub-cliff gaps with interpolated foreground RGB & high foreground disparity
-            # so they properly occlude the background wall in the Z-buffer, while never bridging
-            # real disocclusion cliffs (dw >= min_gap).
-            if W >= 2 and min_gap >= 2:
+            # 1D Continuous Surface Span Splatting (strictly on smooth non-cliff surfaces):
+            # When a curved foreground surface (pants, arm, face, chin) steps down smoothly by 1-2px
+            # (1 <= dw <= 2, local_span <= 4), point splatting leaves 1-2px gaps where the distant
+            # background wall pokes straight through the person as bright diagonal streaks.
+            # Requiring local_span <= 4 guarantees we NEVER stretch hair/ear/shoulder pixels across
+            # a blurred depth cliff into a disocclusion hole!
+            if W >= 2:
                 w0_hw = w_hw[:, :-1]
                 w1_hw = w_hw[:, 1:]
                 dw_hw = w0_hw - w1_hw
                 fly_pair = flying_hw[:, :-1] | flying_hw[:, 1:]
-                cont_hw = (dw_hw >= 1) & (dw_hw < min_gap) & (~fly_pair)
+                smooth_pair = (local_span[:, :-1] <= 4.0) & (local_span[:, 1:] <= 4.0)
+                cont_hw = (dw_hw >= 1) & (dw_hw <= 2) & (~fly_pair) & smooth_pair
                 if bool(cont_hw.any()):
                     col0 = col_grid[:, :-1]
                     row0 = torch.arange(H, dtype=torch.long, device=dev).unsqueeze(1).expand(H, W - 1)
                     x0_hw = col0 - w0_hw
                     src0_hw = row0 * W + col0
                     src1_hw = src0_hw + 1
-                    for s in range(1, min_gap):
+                    for s in (1, 2):
                         sel = cont_hw & (dw_hw >= s)
                         if not bool(sel.any()):
                             break
@@ -539,13 +542,16 @@ def _pixel_warp_video_on_device(
                 )
                 shifted_flat[:, c_mask] = interp.round().clamp(0, 255).to(torch.uint8)
 
-            # Step B: Dilate ONLY real disocclusion holes by 2px on the background side
-            # to clean anti-aliased depth boundary halos, without touching foreground objects.
+            # Step B: Dilate ONLY real disocclusion holes by 4px strictly on the BACKGROUND side
+            # (using covered-only local minimum disparity so floors/sloped walls work too).
+            # This swallows wispy old-position hair/motion-blur ghosts along the outer border of
+            # the hole while NEVER biting into the shifted foreground person (ear, jaw, neck, arm).
             disp_hw = disp_dest.reshape(H, W).float()
             if bool(real_hole_hw.any()):
-                dilated_real = F.max_pool2d(real_hole_hw[None, None].float(), kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
-                local_min_disp = -F.max_pool2d(-disp_hw[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
-                is_bg_side = (disp_hw <= local_min_disp + 1.5) | real_hole_hw
+                dilated_real = F.max_pool2d(real_hole_hw[None, None].float(), kernel_size=9, stride=1, padding=4)[0, 0] > 0.5
+                cov_disp = torch.where(real_hole_hw, torch.full_like(disp_hw, 1e6), disp_hw)
+                local_min_bg = -F.max_pool2d(-cov_disp[None, None], kernel_size=9, stride=1, padding=4)[0, 0]
+                is_bg_side = (disp_hw <= local_min_bg + 2.0) | real_hole_hw
                 clean_hole_hw = real_hole_hw | (dilated_real & is_bg_side)
             else:
                 clean_hole_hw = real_hole_hw
