@@ -277,6 +277,63 @@ def _save_depth_video_mp4(depth_cfhw: torch.Tensor, fps: float, frame_offset: in
         return None
 
 
+def _composite_inpainted_holes(
+    warped_cfhw: torch.Tensor,
+    inpainted_cfhw: torch.Tensor,
+    holes_fhw: torch.Tensor,
+    *,
+    soft_seam_blend: bool = True,
+) -> torch.Tensor:
+    """Composite LTX inpainted pixels strictly onto disocclusion holes, keeping all non-hole
+    warped pixels (faces, text, arms, clothing) 100% sharp at any resolution (320p..1080p+).
+
+    Avoids Wan2GP's default low-res Laplacian dilation (6px at 64px = ~54px bleed on 320p)
+    that would otherwise overwrite foreground subjects with hallucinated pixels.
+    """
+    with torch.device("cpu"):
+        n_frames = min(int(warped_cfhw.shape[1]), int(inpainted_cfhw.shape[1]), int(holes_fhw.shape[0]))
+        if n_frames <= 0:
+            return inpainted_cfhw
+        warped = warped_cfhw[:, :n_frames].detach().cpu().float()
+        inpainted = inpainted_cfhw[:, :n_frames].detach().cpu().float()
+        if inpainted.shape[-2:] != warped.shape[-2:]:
+            inpainted = F.interpolate(
+                inpainted.permute(1, 0, 2, 3),
+                size=warped.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            ).permute(1, 0, 2, 3)
+
+        hole = holes_fhw[:n_frames].detach().cpu().float().unsqueeze(1)  # (F, 1, H, W)
+        H, W = int(warped.shape[2]), int(warped.shape[3])
+
+        # Compensate tiny 1-3% VAE brightness/color drift using a narrow 4px border ring outside holes
+        ring_dil = F.max_pool2d(hole, kernel_size=9, stride=1, padding=4)
+        ring = (ring_dil - hole).clamp_(0.0, 1.0)  # (F, 1, H, W)
+        ring_cfhw = ring.permute(1, 0, 2, 3)  # (1, F, H, W)
+        ring_sum = ring_cfhw.sum(dim=(2, 3), keepdim=True)  # (1, F, 1, 1)
+        valid_ring = ring_sum > 16.0
+        delta = ((warped - inpainted) * ring_cfhw).sum(dim=(2, 3), keepdim=True) / ring_sum.clamp(min=1.0)
+        delta = torch.where(valid_ring, delta.clamp(-12.0, 12.0), torch.zeros_like(delta))
+        inpainted_adj = (inpainted + delta).clamp_(0.0, 255.0)
+
+        if soft_seam_blend:
+            # Resolution-proportional tight feather: 1px at 320p, 2px at 576-720p, 3px at 960p+
+            feather_r = max(1, min(3, int(round(min(H, W) / 320.0))))
+            k = feather_r * 2 + 1
+            # Dilate 1px to cover the 1px preprocess border, then feather softly
+            alpha = F.max_pool2d(hole, kernel_size=3, stride=1, padding=1)
+            alpha = F.avg_pool2d(alpha, kernel_size=k, stride=1, padding=feather_r)
+            alpha = F.avg_pool2d(alpha, kernel_size=k, stride=1, padding=feather_r)
+            alpha = torch.maximum(alpha, hole).clamp_(0.0, 1.0)
+        else:
+            alpha = hole
+
+        alpha_1fhw = alpha.permute(1, 0, 2, 3)  # (1, F, H, W)
+        blended = inpainted_adj * alpha_1fhw + warped * (1.0 - alpha_1fhw)
+        return blended.round().clamp(0.0, 255.0).to(torch.uint8).contiguous()
+
+
 def _build_sigmas(steps: int, latent_5d: torch.Tensor, device: torch.device) -> torch.Tensor:
     try:
         from models.ltx2.ltx_core.components.schedulers import LTX2Scheduler
@@ -661,6 +718,12 @@ class StereoGraftRuntime:
                         return _orig(*a, **kw)
                     lm.forward = _aligned_lm_fwd
 
+                import models.ltx2.ltx2 as ltx2_mod
+
+                orig_lap_blend = getattr(ltx2_mod, "LTX2_INPAINTING_LAPLACIAN_BLEND", True)
+                orig_pre_dil = getattr(ltx2_mod, "LTX2_INPAINTING_PREPROCESS_MASK_DILATION", 5)
+                ltx2_mod.LTX2_INPAINTING_LAPLACIAN_BLEND = False
+                ltx2_mod.LTX2_INPAINTING_PREPROCESS_MASK_DILATION = 1
                 try:
                     # Mask: (1, F, H, W) uint8 (255 = hole to context-inpaint, 0 = preserve sharp warped pixels)
                     mask_1fhw = holes_fhw.unsqueeze(0).to(torch.uint8).mul(255).cpu().contiguous()
@@ -690,6 +753,8 @@ class StereoGraftRuntime:
                         set_progress_status=_status_cb,
                     )
                 finally:
+                    ltx2_mod.LTX2_INPAINTING_LAPLACIAN_BLEND = orig_lap_blend
+                    ltx2_mod.LTX2_INPAINTING_PREPROCESS_MASK_DILATION = orig_pre_dil
                     if lm is not None and orig_lm_fwd is not None:
                         lm.forward = orig_lm_fwd
                     del te_obj
@@ -704,6 +769,14 @@ class StereoGraftRuntime:
                     elif rf.max() <= 1.05:
                         rf = rf.clamp(0.0, 1.0) * 255.0
                     right_cfhw = rf.round().clamp(0, 255).to(torch.uint8)
+                # Composite LTX inpainted pixels strictly onto disocclusion holes, keeping
+                # all non-hole warped pixels (faces, hands, text, clothing) 100% sharp at 320p..1080p+
+                right_cfhw = _composite_inpainted_holes(
+                    warped_work_cfhw,
+                    right_cfhw,
+                    holes_fhw,
+                    soft_seam_blend=soft_seam_blend,
+                )
                 if right_cfhw.shape[-2:] != (orig_h, orig_w):
                     right_cfhw = (
                         F.interpolate(
